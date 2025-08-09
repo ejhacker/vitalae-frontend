@@ -1,4 +1,5 @@
 // Global variables
+const API_URL = "https://vitalae-backend.onrender.com";
 let socket;
 let charts = {};
 let currentUser = null;
@@ -101,7 +102,7 @@ async function handleLogin(event) {
     console.log('Login data:', loginData);
     
     try {
-        const response = await fetch('/api/auth/login', {
+        const response = await fetch(`${API_URL}/api/auth/login`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -133,7 +134,7 @@ async function handleLogin(event) {
         }
     } catch (error) {
         console.error('Login error:', error);
-        showNotification('Login failed: Network error', 'error');
+        showNotification('Login failed: Network error - please check your connection', 'error');
     } finally {
         showLoading(false);
     }
@@ -156,7 +157,7 @@ async function handleSignup(event) {
     console.log('Signup data:', signupData);
     
     try {
-        const response = await fetch('/api/auth/register', {
+        const response = await fetch(`${API_URL}/api/auth/register`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -188,7 +189,7 @@ async function handleSignup(event) {
         }
     } catch (error) {
         console.error('Signup error:', error);
-        showNotification('Signup failed: Network error', 'error');
+        showNotification('Signup failed: Network error - please check your connection', 'error');
     } finally {
         showLoading(false);
     }
@@ -218,7 +219,7 @@ async function handleProfileSubmit(event) {
     
     try {
         const token = localStorage.getItem('vitalae_token');
-        const response = await fetch('/api/health/profile', {
+        const response = await fetch(`${API_URL}/api/health/profile`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -246,7 +247,7 @@ async function handleProfileSubmit(event) {
         }
     } catch (error) {
         console.error('Profile save error:', error);
-        showNotification('Profile save failed: Network error', 'error');
+        showNotification('Profile save failed: Network error - please check your connection', 'error');
     } finally {
         showLoading(false);
     }
@@ -717,11 +718,22 @@ function refreshData() {
 function connectSocket() {
     console.log('Connecting to Socket.IO...');
     
-    socket = io();
+    // Connect to the backend server for real-time data
+    socket = io(API_URL, {
+        transports: ['websocket', 'polling'],
+        timeout: 20000,
+        forceNew: true
+    });
     
     socket.on('connect', () => {
-        console.log('Connected to server');
+        console.log('Connected to VITALAÉ backend server');
         showNotification('Connected to VITALAÉ monitoring system', 'success');
+        
+        // Authenticate socket connection if user is logged in
+        const token = localStorage.getItem('vitalae_token');
+        if (token && currentUser) {
+            socket.emit('authenticate', { token, userId: currentUser.id });
+        }
     });
     
     socket.on('healthData', (data) => {
@@ -729,9 +741,35 @@ function connectSocket() {
         updateHealthData(data);
     });
     
+    socket.on('authenticated', (data) => {
+        console.log('Socket authenticated:', data);
+        showNotification('Real-time monitoring activated', 'success');
+    });
+    
+    socket.on('authError', (error) => {
+        console.error('Socket authentication error:', error);
+        showNotification('Authentication error: ' + error.message, 'error');
+    });
+    
     socket.on('disconnect', () => {
         console.log('Disconnected from server');
         showNotification('Connection lost. Attempting to reconnect...', 'error');
+    });
+    
+    socket.on('connect_error', (error) => {
+        console.error('Socket connection error:', error);
+        showNotification('Failed to connect to monitoring system', 'error');
+    });
+    
+    socket.on('reconnect', () => {
+        console.log('Reconnected to server');
+        showNotification('Connection restored', 'success');
+        
+        // Re-authenticate on reconnection
+        const token = localStorage.getItem('vitalae_token');
+        if (token && currentUser) {
+            socket.emit('authenticate', { token, userId: currentUser.id });
+        }
     });
 }
 
@@ -799,46 +837,72 @@ function updateHealthData(data) {
 // Validate token and redirect
 async function validateTokenAndRedirect(token) {
     try {
-        const response = await fetch('/api/auth/validate', {
+        showLoading(true);
+        const response = await fetch(`${API_URL}/api/auth/validate`, {
             method: 'GET',
             headers: {
-                'Authorization': `Bearer ${token}`
+                'Authorization': `Bearer ${token}`,
+                'Accept': 'application/json'
             }
         });
         
         if (response.ok) {
             const data = await response.json();
             currentUser = data.user;
+            console.log('Token validated, user:', currentUser);
             
             // Check if user has profile
-            const profileResponse = await fetch('/api/health/profile', {
+            const profileResponse = await fetch(`${API_URL}/api/health/profile`, {
                 method: 'GET',
                 headers: {
-                    'Authorization': `Bearer ${token}`
+                    'Authorization': `Bearer ${token}`,
+                    'Accept': 'application/json'
                 }
             });
             
             if (profileResponse.ok) {
                 await animateTransition('auth-section', 'dashboard-section');
                 showSection('dashboard-section');
+                showNotification('Welcome back, ' + currentUser.name + '!', 'success');
             } else {
                 await animateTransition('auth-section', 'profile-section');
                 showSection('profile-section');
+                showNotification('Please complete your health profile', 'info');
             }
             
             // Update user info
             document.getElementById('userName').textContent = currentUser.name;
             document.getElementById('userEmail').textContent = currentUser.email;
+            
+            // Re-establish socket connection with authentication
+            if (socket && socket.connected) {
+                socket.emit('authenticate', { token, userId: currentUser.id });
+            }
+            
+        } else {
+            console.error('Token validation failed');
+            localStorage.removeItem('vitalae_token');
+            showNotification('Session expired. Please login again.', 'error');
         }
     } catch (error) {
         console.error('Token validation error:', error);
         localStorage.removeItem('vitalae_token');
+        showNotification('Connection error. Please try again.', 'error');
+    } finally {
+        showLoading(false);
     }
 }
 
 // Logout function
 function logout() {
     localStorage.removeItem('vitalae_token');
+    
+    // Disconnect socket
+    if (socket && socket.connected) {
+        socket.emit('logout');
+        socket.disconnect();
+    }
+    
     currentUser = null;
     
     // Reset charts
@@ -873,49 +937,24 @@ function logout() {
     showAuthForm('login');
     
     showNotification('Successfully signed out', 'success');
+    
+    // Reconnect socket for anonymous access
+    connectSocket();
 }
 
-// Test authentication functions (for debugging)
-function testAuth() {
-    console.log('Testing authentication...');
+// Fetch health data from API
+async function fetchHealthData() {
+    const token = localStorage.getItem('vitalae_token');
+    if (!token || !currentUser) return;
     
-    // Test login
-    const testLoginData = {
-        email: 'test@vitalae.com',
-        password: 'test123'
-    };
-    
-    fetch('/api/auth/login', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(testLoginData)
-    })
-    .then(response => response.json())
-    .then(data => {
-        console.log('Test login result:', data);
-        showNotification('Test login result: ' + JSON.stringify(data, null, 2), 'info');
-    })
-    .catch(error => {
-        console.error('Test login error:', error);
-        showNotification('Test login error: ' + error.message, 'error');
-    });
-}
-
-// Global functions for manual testing
-window.testLogin = function() {
-    document.getElementById('loginEmail').value = 'test@vitalae.com';
-    document.getElementById('loginPassword').value = 'test123';
-    handleLogin({ preventDefault: () => {} });
-};
-
-window.testRegister = function() {
-    document.getElementById('signupName').value = 'Test User';
-    document.getElementById('signupEmail').value = 'test2@vitalae.com';
-    document.getElementById('signupPassword').value = 'test123';
-    handleSignup({ preventDefault: () => {} });
-};
-
-window.testAuth = testAuth;
-window.refreshData = refreshData;
+    try {
+        const response = await fetch(`${API_URL}/api/health/data`, {
+            method: 'GET',
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Accept': 'application/json'
+            }
+        });
+        
+        if (response.ok) {
+            const data = await response.json();
